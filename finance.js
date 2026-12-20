@@ -73,8 +73,48 @@ export function balances(s) {
 }
 export function liquid(s) {
   const b = balances(s), by = { van_hanh: 0, du_phong: 0, nghia_vu: 0, co_hoi: 0 };
-  for (const a of s.accounts) by[a.bucket] += toVnd(b[a.id], a.currency, s.rates);
+  for (const a of s.accounts) if (!isCard(a)) by[a.bucket] += toVnd(b[a.id], a.currency, s.rates); // nợ thẻ không phải tiền có sẵn
   return { total: Object.values(by).reduce((x, y) => x + y, 0), by };
+}
+
+/* ---------- Thẻ tín dụng ---------- */
+// Quẹt thẻ là khoản chi (tính ngân sách ngay ngày quẹt). Trả thẻ là chuyển tiền từ ngân hàng sang thẻ, không phải khoản chi thứ hai.
+export const isCard = a => a?.bucket === 'the';
+const onDay = (y, m, d) => iso(new Date(y, m, Math.min(d, new Date(y, m + 1, 0).getDate()))); // ngày 31 của tháng 30 ngày -> ngày 30
+export const cardDue = (a, close) => { const d = parse(close), p = onDay(d.getFullYear(), d.getMonth(), a.pay_day); return p > close ? p : onDay(d.getFullYear(), d.getMonth() + 1, a.pay_day); };
+export function cardCycle(a, today) { // ngày chốt vẫn thuộc kỳ đang mở, sang hôm sau mới là đã chốt
+  const y = today.getFullYear(), m = today.getMonth(), i = onDay(y, m, a.close_day) >= iso(today) ? 0 : 1, C = k => onDay(y, m + i + k, a.close_day), after = d => iso(addDays(parse(d), 1));
+  return { from: after(C(-1)), close: C(0), due: cardDue(a, C(0)), lastFrom: after(C(-2)), last: C(-1), lastDue: cardDue(a, C(-1)) };
+}
+export function cardInfo(s, a, today) {
+  const c = cardCycle(a, today), opening = -(a.opening || 0); let stmt = 0, paid = 0, debt = opening, spent = 0, pending = 0;
+  // Dư nợ có sẵn lúc khai báo thẻ thuộc kỳ sao kê gần nhất còn chưa tới hạn vào ngày khai báo.
+  if (!a.opened || c.lastDue >= a.opened) stmt = opening;
+  for (const t of s.tx) {
+    const from = t.account_id === a.id, to = t.type === 'transfer' && t.to_account_id === a.id; if (!from && !to) continue;
+    if (to && t.status === 'pending') pending += t.to_amount ?? t.amount; if (!isOk(t)) continue;
+    const d = t.ts.slice(0, 10), v = to ? -(t.to_amount ?? t.amount) : t.type === 'in' ? -t.amount : t.amount;
+    debt += v; if (d <= c.last) stmt += v; else if (v < 0) paid -= v; else spent += v;
+  }
+  stmt = Math.max(0, stmt); const remain = Math.max(0, Math.min(stmt - paid, debt));
+  return { ...c, stmt, paid, remain, spent, debt, unbilled: Math.max(0, debt - remain), pending, left: (a.climit || 0) - debt, used: a.climit ? Math.max(0, debt) / a.climit : 0, late: remain > 0 && c.lastDue < iso(today) };
+}
+export const cards = (s, today) => s.accounts.filter(isCard).map(a => ({ a, ...cardInfo(s, a, today) }));
+export const cardDebt = s => { const b = balances(s); return s.accounts.reduce((n, a) => isCard(a) ? n + Math.max(0, -b[a.id]) : n, 0); };
+// Kiểm tra thông tin thẻ, dùng chung cho hai máy chủ. Chỉ giữ 4 số cuối, không bao giờ lưu đủ số thẻ.
+export function cardFields(b, need) {
+  const d = (v, m) => { need(Number.isInteger(v) && v >= 1 && v <= 31, m); return v; };
+  need(Number.isFinite(b.climit) && b.climit > 0 && b.climit < 1e15, 'Nhập hạn mức tín dụng.');
+  const r = { number: String(b.number || '').replace(/\D/g, '').slice(-4), currency: 'VND', climit: Math.round(b.climit), close_day: d(b.close_day, 'Ngày chốt sao kê từ 1 đến 31.'), pay_day: d(b.pay_day, 'Ngày thanh toán từ 1 đến 31.') };
+  need(r.close_day !== r.pay_day, 'Ngày thanh toán phải khác ngày chốt sao kê.'); return r;
+}
+// Dòng "thanh toán thẻ" trong sao kê: trả về [tài khoản trả, thẻ] để ghi là chuyển tiền, không ghi thành khoản chi mới.
+export function cardPayment(content, account, type, accounts, remains = {}, amount = 0) {
+  const t = deburr(content), say = /the tin dung|credit card|\b(thanh toan|tra no|tra|tt|nop tien) (du no |no |sao ke )?the\b(?! ghi no)(?! tai)/.test(t);
+  if (isCard(account)) { const from = accounts.find(a => a.id === account.pay_from && !isCard(a)); return type === 'in' && from && (say || /thanh toan|payment|nop tien/.test(t)) ? [from, account] : null; }
+  if (type !== 'out' || !say || account.currency !== 'VND') return null;
+  const L = accounts.filter(isCard), n = L.filter(a => a.number && new RegExp(`(^|\\D)(\\d*[x*]+\\d*)?\\d*${a.number}(\\D|$)`).test(t)), same = L.filter(a => amount && remains[a.id] === amount), hit = n.length === 1 ? n[0] : L.length === 1 ? L[0] : same.length === 1 ? same[0] : null;
+  return hit ? [account, hit] : null;
 }
 export const group = t => CATS[t.category]?.g;
 export function sum(s, from, to, f) { // [from, to) theo chuỗi ngày ISO
@@ -123,6 +163,10 @@ export function forecast(s, sc = {}, today = new Date(), n = 12) {
     put(i, 'out', rest * (i ? 1 : left), 'Chi sinh hoạt khác');
     put(i, 'out', i ? debts(s, sc.sell && i >= sc.sell.month ? sc.sell.id : 0) * (sc.rateUp || 0) / 12 : 0, 'Lãi vay tăng thêm');
   }
+  for (const c of cards(s, today)) { // nợ thẻ trả vào tháng đến hạn
+    const at = d => Math.max(0, +d.slice(0, 4) * 12 + +d.slice(5, 7) - 1 - base);
+    put(at(c.lastDue), 'out', c.remain, `Thanh toán ${c.a.name}`); put(at(c.due), 'out', c.unbilled, `Thanh toán ${c.a.name}`);
+  }
   if (sc.shock) put(sc.shockMonth || 0, 'out', sc.shock, sc.shockName || 'Khoản phát sinh');
   if (sc.topup) put(1, 'out', sc.topup, 'Bổ sung tài sản bảo đảm');
   if (sc.sell) put(sc.sell.month, sc.sell.net >= 0 ? 'in' : 'out', Math.abs(sc.sell.net), 'Tiền ròng từ bán tài sản');
@@ -133,7 +177,7 @@ export function forecast(s, sc = {}, today = new Date(), n = 12) {
 }
 
 export function metrics(s, today) {
-  const l = liquid(s), f = forecast(s, {}, today), d90 = due(s, today, 90), item = (k, c) => {
+  const l = liquid(s), f = forecast(s, {}, today), d90 = due(s, today, 90) + cardDebt(s), item = (k, c) => {
     const until = iso(new Date(today.getFullYear(), today.getMonth() + 12, 0));
     return s.bills.filter(b => b.kind === k && b.category === c).reduce((n, b) => n + occurrences(b, until).length * b.amount, 0);
   };
@@ -163,6 +207,19 @@ export function alerts(s, today) {
   if (pend.length) add('warn', `${pend.length} khoản chờ duyệt`, { vnd: pend.reduce((n, t) => n + t.vnd, 0), tpl: 'Tổng cộng {v}.' }, 'tx');
   const late = s.bills.filter(b => b.due < t0);
   if (late.length) add('bad', `${late.length} khoản đã quá hạn`, { vnd: late.reduce((n, b) => n + b.amount, 0), tpl: late.map(b => b.name).join(', ') + '. Tổng {v}.' }, 'bills');
+  const bal = balances(s), dm = d => `${+d.slice(8)}/${+d.slice(5, 7)}`;
+  for (const c of cards(s, today)) {
+    const n = c.a.name, days = Math.round((parse(c.lastDue) - parse(t0)) / 864e5), from = s.accounts.find(a => a.id === c.a.pay_from);
+    if (c.remain > 0) {
+      if (c.pending >= c.remain) add('info', `${n}: khoản trả thẻ đang chờ duyệt`, { vnd: c.pending, tpl: `{v}, hạn ${dm(c.lastDue)}.` }, 'tx');
+      else if (c.late) add('bad', `${n}: quá hạn thanh toán`, { vnd: c.remain, tpl: `Còn phải trả {v}, hạn ${dm(c.lastDue)}. Trả ngay để giảm lãi và phí phạt.` }, 'bills');
+      else add(days <= 7 ? 'warn' : 'info', days === 0 ? `${n}: hôm nay là hạn thanh toán` : days <= 7 ? `${n}: còn ${days} ngày đến hạn thanh toán` : `${n}: đã chốt sao kê ngày ${dm(c.last)}`, { vnd: c.remain, tpl: `Cần trả {v} trước ngày ${dm(c.lastDue)}.` }, 'bills');
+      if (days <= 10 && from && from.currency === 'VND' && bal[from.id] < c.remain) add('bad', `${from.name} không đủ tiền trả ${n}`, { vnd: c.remain - bal[from.id], tpl: 'Cần chuyển thêm {v} vào tài khoản này.' }, 'bills');
+    }
+    const left = Math.round((parse(c.close) - parse(t0)) / 864e5);
+    if (left <= 3 && c.unbilled > 0) add('info', `${n}: ${left ? `còn ${left} ngày nữa` : 'hôm nay'} chốt sao kê`, { vnd: c.unbilled, tpl: `Kỳ này đã chi {v}, hạn trả ${dm(c.due)}.` }, 'bills');
+    if (c.used >= .8) add(c.used > 1 ? 'bad' : 'warn', `${n}: đã dùng ${Math.round(c.used * 100)}% hạn mức`, { vnd: Math.abs(c.left), tpl: c.left < 0 ? 'Vượt hạn mức {v}.' : 'Còn dùng được {v}.' }, 'bills');
+  }
   const floor = s.settings.min_cash || 0, f = forecast(s, {}, today), c = forecast(s, PRESETS.than_trong, today);
   if (f.low.end < floor) add('bad', 'Dự báo xuống dưới mức sàn', { vnd: f.low.end, tpl: `Tháng ${label(f.low.key)} chỉ còn {v}, kể cả khi thu đúng lịch.` }, 'forecast');
   else if (c.low.end < floor) add('warn', 'Kịch bản thận trọng xuống dưới mức sàn', { vnd: c.low.end, tpl: `Nếu cổ tức chậm, tháng ${label(c.low.key)} còn {v}.` }, 'forecast');
@@ -238,8 +295,8 @@ export const debts = (s, except = 0) => (s.settings.loan_principal || 0) + held(
 export function wealth(s) {
   const by = Object.fromEntries(Object.keys(ATYPES).map(k => [k, 0])), cash = liquid(s).total;
   for (const a of held(s)) by[a.type] += assetOwn(a, s.rates);
-  const assets = Object.values(by).reduce((x, y) => x + y, 0), debt = debts(s);
-  return { cash, by, assets, debt, net: cash + assets - debt };
+  const assets = Object.values(by).reduce((x, y) => x + y, 0), card = cardDebt(s), debt = debts(s) + card;
+  return { cash, by, assets, card, debt, net: cash + assets - debt };
 }
 // Dòng tiền của một tài sản: 12 tháng đã qua theo giao dịch, 12 tháng tới theo lịch tiền.
 export function assetFlow(s, id, today) {
@@ -268,5 +325,5 @@ export function assetPlan(s, sc = {}, today = new Date()) {
   const topup = rows.reduce((n, r) => n + r.topup, 0);
   const fc = forecast(s, { divCut: sc.divCut, vacant: sc.vacant, rateUp: sc.rateUp, topup, sell: sale && { id: pick.id, month: sale.month, net: sale.net } }, today);
   const w = wealth(s), assets = rows.reduce((n, r) => n + (sale && r.a === pick ? 0 : r.after * (r.a.share ?? 100) / 100), 0);
-  return { rows, sale, topup, fc, before: w.net, after: w.cash + assets - debts(s, sale ? pick.id : 0) + (sale ? sale.net : 0) };
+  return { rows, sale, topup, fc, before: w.net, after: w.cash + assets - w.card - debts(s, sale ? pick.id : 0) + (sale ? sale.net : 0) };
 }
