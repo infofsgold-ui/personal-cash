@@ -116,6 +116,8 @@ export function cardPayment(content, account, type, accounts, remains = {}, amou
   const L = accounts.filter(isCard), n = L.filter(a => a.number && new RegExp(`(^|\\D)(\\d*[x*]+\\d*)?\\d*${a.number}(\\D|$)`).test(t)), same = L.filter(a => amount && remains[a.id] === amount), hit = n.length === 1 ? n[0] : L.length === 1 ? L[0] : same.length === 1 ? same[0] : null;
   return hit ? [account, hit] : null;
 }
+// Ảnh đại diện: trình duyệt đã thu nhỏ thành JPEG vuông, phải vừa một ô Google Sheets (50.000 ký tự).
+export const photoOk = p => p === '' || (typeof p === 'string' && p.length <= 45000 && /^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+=*$/.test(p));
 export const group = t => CATS[t.category]?.g;
 export function sum(s, from, to, f) { // [from, to) theo chuỗi ngày ISO
   return s.tx.reduce((n, t) => isOk(t) && t.ts >= from && t.ts < to && f(t) ? n + t.vnd : n, 0);
